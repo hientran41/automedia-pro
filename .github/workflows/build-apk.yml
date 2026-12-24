@@ -19,39 +19,54 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Prepare SDK, Gradle 8.7 & Build APK
+      - name: Extract Clean Workspace & Build APK
         run: |
           set -eo pipefail
 
-          # 1. Tự động giải nén nếu có file .zip dự án trong kho chứa
+          BUILD_WS="/tmp/clean_build_ws"
+          rm -rf "$BUILD_WS"
+          mkdir -p "$BUILD_WS"
+
+          # 1. Giải nén file .zip sang thư mục tạm sạch hoàn toàn để không dính tệp lẻ ở thư mục gốc
           ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" -print -quit)
           if [ -n "$ZIP_FILE" ]; then
-            echo "Đang giải nén mã nguồn từ: $ZIP_FILE"
-            unzip -q -o "$ZIP_FILE" -d .
+            echo "Đang giải nén mã nguồn sạch từ: $ZIP_FILE"
+            unzip -q -o "$ZIP_FILE" -d "$BUILD_WS"
+            SEARCH_DIR="$BUILD_WS"
+          else
+            SEARCH_DIR="$PWD"
           fi
 
-          # 2. Tự động tìm đúng thư mục chứa settings.gradle.kts
-          SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" -print -quit)
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::Không tìm thấy settings.gradle.kts! Hãy upload file AutoMediaPro-Android-APK-Project.zip lên kho chứa."
+          # 2. Định vị chính xác thư mục dự án dựa trên tệp AndroidManifest.xml hoàn chỉnh
+          MANIFEST_FILE=$(find "$SEARCH_DIR" -maxdepth 6 -path "*/app/src/main/AndroidManifest.xml" -print -quit)
+          if [ -z "$MANIFEST_FILE" ]; then
+            echo "::error::Không tìm thấy app/src/main/AndroidManifest.xml trong gói ZIP!"
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Biên dịch dự án tại: $PROJECT_DIR"
+          PROJECT_DIR=$(cd "$(dirname "$MANIFEST_FILE")/../../.." && pwd)
+          echo "Đã vào đúng thư mục dự án hoàn chỉnh: $PROJECT_DIR"
           cd "$PROJECT_DIR"
 
-          if [ ! -f "app/src/main/AndroidManifest.xml" ] || [ ! -f "app/src/main/java/com/automediapro/car/ui/MainActivity.kt" ]; then
-            echo "::error::Thiếu tệp trong app/src/main/! Hãy upload nguyên file AutoMediaPro-Android-APK-Project.zip lên kho chứa."
-            exit 1
-          fi
-
-          # 3. Kích hoạt cờ OptIn Media3 cho trình biên dịch Kotlin
+          # 3. Kích hoạt cờ OptIn Media3 & cấu hình R8 chuẩn cho AGP 8.5
           if ! grep -q "UnstableApi" app/build.gradle.kts; then
             sed -i 's/jvmTarget = "17"/jvmTarget = "17"\n        freeCompilerArgs += listOf("-opt-in=androidx.media3.common.util.UnstableApi")/' app/build.gradle.kts
           fi
 
-          # 4. Kết nối trực tiếp Android SDK có sẵn trên máy chủ Ubuntu
+          cat << 'EOF' > app/proguard-rules.pro
+          -keepattributes SourceFile,LineNumberTable,*Annotation*
+          -dontobfuscate
+          -dontwarn javax.annotation.**
+          -dontwarn org.checkerframework.**
+          -dontwarn com.google.errorprone.**
+          -dontwarn sun.misc.**
+          -dontwarn org.conscrypt.**
+          -dontwarn org.bouncycastle.**
+          -dontwarn org.openjsse.**
+          -keep class com.automediapro.car.data.model.** { *; }
+          EOF
+
+          # 4. Kết nối Android SDK trên máy chủ Ubuntu
           export ANDROID_SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
@@ -61,14 +76,14 @@ jobs:
             yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           fi
 
-          # 5. Tải trực tiếp Gradle 8.7 chính thức và xuất APK
+          # 5. Cài đặt Gradle 8.7 và biên dịch APK
           curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle-8.7.zip
           unzip -q -o /tmp/gradle-8.7.zip -d /tmp/
           export PATH="/tmp/gradle-8.7/bin:$PATH"
 
           gradle assembleDebug assembleRelease --no-daemon --stacktrace
 
-          # 6. Đưa các file APK ra thư mục đầu ra cố định
+          # 6. Gom file APK đầu ra để đóng gói tải về
           mkdir -p "$GITHUB_WORKSPACE/apk-output/debug" "$GITHUB_WORKSPACE/apk-output/release"
           cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/apk-output/debug/"
           cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/apk-output/release/"
