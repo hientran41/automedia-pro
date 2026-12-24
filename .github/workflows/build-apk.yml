@@ -8,35 +8,79 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout Source
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare SDK, Gradle 8.7 & Build APK
+        run: |
+          set -eo pipefail
 
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+          # 1. Tự động giải nén nếu có file .zip dự án trong kho chứa
+          ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" -print -quit)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Đang giải nén mã nguồn từ: $ZIP_FILE"
+            unzip -q -o "$ZIP_FILE" -d .
+          fi
 
-      - name: Build Universal Debug & Release APK
-        run: gradle assembleDebug assembleRelease --stacktrace
+          # 2. Tự động tìm đúng thư mục chứa settings.gradle.kts
+          SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" -print -quit)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Không tìm thấy settings.gradle.kts! Hãy upload file AutoMediaPro-Android-APK-Project.zip lên kho chứa."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Biên dịch dự án tại: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          if [ ! -f "app/src/main/AndroidManifest.xml" ] || [ ! -f "app/src/main/java/com/automediapro/car/ui/MainActivity.kt" ]; then
+            echo "::error::Thiếu tệp trong app/src/main/! Hãy upload nguyên file AutoMediaPro-Android-APK-Project.zip lên kho chứa."
+            exit 1
+          fi
+
+          # 3. Kích hoạt cờ OptIn Media3 cho trình biên dịch Kotlin
+          if ! grep -q "UnstableApi" app/build.gradle.kts; then
+            sed -i 's/jvmTarget = "17"/jvmTarget = "17"\n        freeCompilerArgs += listOf("-opt-in=androidx.media3.common.util.UnstableApi")/' app/build.gradle.kts
+          fi
+
+          # 4. Kết nối trực tiếp Android SDK có sẵn trên máy chủ Ubuntu
+          export ANDROID_SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT" -name "sdkmanager" -print -quit 2>/dev/null || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
+          # 5. Tải trực tiếp Gradle 8.7 chính thức và xuất APK
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle-8.7.zip
+          unzip -q -o /tmp/gradle-8.7.zip -d /tmp/
+          export PATH="/tmp/gradle-8.7/bin:$PATH"
+
+          gradle assembleDebug assembleRelease --no-daemon --stacktrace
+
+          # 6. Đưa các file APK ra thư mục đầu ra cố định
+          mkdir -p "$GITHUB_WORKSPACE/apk-output/debug" "$GITHUB_WORKSPACE/apk-output/release"
+          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/apk-output/debug/"
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/apk-output/release/"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: AutoMediaPro-Universal-Debug-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: apk-output/debug/*.apk
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: AutoMediaPro-Universal-Release-APK
-          path: app/build/outputs/apk/release/*.apk
+          path: apk-output/release/*.apk
