@@ -43,7 +43,6 @@ jobs:
                 app/src/main/res/layout/view_player_dock.xml \
                 app/src/main/res/layout/view_screen_off_overlay.xml
 
-          # 1. Cấu hình app/build.gradle.kts (minSdk 26 chuẩn Android Auto, tắt R8 strict tránh lỗi android.car)
           cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
@@ -58,8 +57,8 @@ jobs:
                   applicationId = "com.vncartube.pro"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 310
-                  versionName = "3.1-Auto16x9"
+                  versionCode = 311
+                  versionName = "3.1.1-Auto16x9"
 
                   ndk {
                       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
@@ -126,7 +125,6 @@ jobs:
           }
           EOF
 
-          # 2. Khai báo automotive_app_desc.xml dùng template cho CarAppService
           cat << 'EOF' > app/src/main/res/xml/automotive_app_desc.xml
           <?xml version="1.0" encoding="utf-8"?>
           <automotiveApp>
@@ -134,7 +132,6 @@ jobs:
           </automotiveApp>
           EOF
 
-          # 3. AndroidManifest.xml (Xoay ngang 16:9 sensorLandscape + CarAppService không xung đột queries)
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -229,7 +226,6 @@ jobs:
           </manifest>
           EOF
 
-          # 4. Bộ Drawables & Icons giao diện tối chuẩn VN Tube
           cat << 'EOF' > app/src/main/res/drawable/bg_vt_box.xml
           <?xml version="1.0" encoding="utf-8"?>
           <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
@@ -339,7 +335,6 @@ jobs:
           </vector>
           EOF
 
-          # 5. Layouts thẻ lưới 3 cột & kệ ngang & màn hình chính 16:9 giống VN Tube
           cat << 'EOF' > app/src/main/res/layout/item_video_card.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1253,7 +1248,6 @@ jobs:
           </FrameLayout>
           EOF
 
-          # 6. Cập nhật VideoAdapter.kt
           cat << 'EOF' > app/src/main/java/com/automediapro/car/ui/VideoAdapter.kt
           package com.automediapro.car.ui
 
@@ -1346,7 +1340,6 @@ jobs:
           }
           EOF
 
-          # 7. Cầu nối Android Auto & Bộ điều khiển trung tâm CarTubeController.kt
           mkdir -p app/src/main/java/com/automediapro/car/car
 
           cat << 'EOF' > app/src/main/java/com/automediapro/car/car/CarProjectionBridge.kt
@@ -2136,7 +2129,6 @@ jobs:
           }
           EOF
 
-          # 8. CarService.kt & CarVideoScreen.kt (Sử dụng ContextThemeWrapper an toàn trên Android Auto Presentation)
           cat << 'EOF' > app/src/main/java/com/automediapro/car/car/CarService.kt
           package com.automediapro.car.car
 
@@ -2186,7 +2178,6 @@ jobs:
           import androidx.car.app.model.ActionStrip
           import androidx.car.app.model.CarIcon
           import androidx.car.app.model.Template
-          import androidx.car.app.navigation.model.MapController
           import androidx.car.app.navigation.model.NavigationTemplate
           import androidx.core.graphics.drawable.IconCompat
           import androidx.lifecycle.Lifecycle
@@ -2234,11 +2225,8 @@ jobs:
                   val builder = NavigationTemplate.Builder().setActionStrip(actionStrip)
                   if (carContext.carAppApiLevel >= 2) {
                       val mapStrip = ActionStrip.Builder().addAction(Action.PAN).build()
-                      val mapController = MapController.Builder()
-                          .setMapActionStrip(mapStrip)
-                          .setPanModeListener { _ -> }
-                          .build()
-                      builder.setMapController(mapController)
+                      builder.setMapActionStrip(mapStrip)
+                      builder.setPanModeListener { _ -> }
                   }
                   return builder.build()
               }
@@ -2344,7 +2332,6 @@ jobs:
           }
           EOF
 
-          # 9. Cập nhật MainActivity.kt (16:9 Toàn màn hình)
           cat << 'EOF' > app/src/main/java/com/automediapro/car/ui/MainActivity.kt
           package com.automediapro.car.ui
 
@@ -2599,7 +2586,6 @@ jobs:
           }
           EOF
 
-          # 10. Thiết lập Android SDK & Biên dịch APK v3.1 (Không dùng --stacktrace để nhật ký rõ ràng)
           export ANDROID_SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
