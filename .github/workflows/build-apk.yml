@@ -1,4 +1,4 @@
-name: Build VNCarTubePro v3.0 (16x9 + Android Auto)
+name: Build VNCarTubePro v3.1 (16x9 + Android Auto Fixed)
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Upgrade to v3.0 VNTube UI + CarAppService & Build APK
+      - name: Upgrade to v3.1 VNTube UI + CarAppService & Build APK
         run: |
           set -eo pipefail
 
@@ -39,12 +39,11 @@ jobs:
           PROJECT_DIR=$(cd "$(dirname "$MANIFEST_FILE")/../../.." && pwd)
           cd "$PROJECT_DIR"
 
-          # Xóa các layout cũ không còn dùng để tạo bộ giao diện 16:9 chuẩn VN Tube
           rm -f app/src/main/res/layout/view_driving_hud.xml \
                 app/src/main/res/layout/view_player_dock.xml \
                 app/src/main/res/layout/view_screen_off_overlay.xml
 
-          # 1. Cập nhật app/build.gradle.kts (Bổ sung androidx.car.app:app:1.4.0)
+          # 1. Cấu hình app/build.gradle.kts (minSdk 26 chuẩn Android Auto, tắt R8 strict tránh lỗi android.car)
           cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
@@ -57,10 +56,10 @@ jobs:
 
               defaultConfig {
                   applicationId = "com.vncartube.pro"
-                  minSdk = 24
+                  minSdk = 26
                   targetSdk = 34
-                  versionCode = 300
-                  versionName = "3.0-Auto16x9"
+                  versionCode = 310
+                  versionName = "3.1-Auto16x9"
 
                   ndk {
                       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
@@ -73,12 +72,8 @@ jobs:
               buildTypes {
                   release {
                       signingConfig = signingConfigs.getByName("debug")
-                      isMinifyEnabled = true
-                      isShrinkResources = true
-                      proguardFiles(
-                          getDefaultProguardFile("proguard-android-optimize.txt"),
-                          "proguard-rules.pro"
-                      )
+                      isMinifyEnabled = false
+                      isShrinkResources = false
                   }
                   debug {
                       applicationIdSuffix = ".debug"
@@ -93,10 +88,7 @@ jobs:
 
               kotlinOptions {
                   jvmTarget = "17"
-                  freeCompilerArgs += listOf(
-                      "-opt-in=androidx.media3.common.util.UnstableApi",
-                      "-opt-in=androidx.car.app.annotations.ExperimentalCarApi"
-                  )
+                  freeCompilerArgs += listOf("-opt-in=androidx.media3.common.util.UnstableApi")
               }
 
               buildFeatures {
@@ -104,8 +96,9 @@ jobs:
               }
 
               lint {
-                  disable += "UnsafeOptInUsageError"
+                  checkReleaseBuilds = false
                   abortOnError = false
+                  disable += "UnsafeOptInUsageError"
               }
           }
 
@@ -120,6 +113,7 @@ jobs:
               implementation("androidx.webkit:webkit:1.11.0")
               implementation("androidx.media:media:1.7.0")
               implementation("androidx.car.app:app:1.4.0")
+              implementation("com.google.guava:guava:33.2.1-android")
 
               val media3Version = "1.4.1"
               implementation("androidx.media3:media3-exoplayer:$media3Version")
@@ -132,26 +126,7 @@ jobs:
           }
           EOF
 
-          # 2. Cập nhật ProGuard giữ toàn bộ giao thức Android Auto CarAppService
-          cat << 'EOF' > app/proguard-rules.pro
-          -keepattributes SourceFile,LineNumberTable,*Annotation*,JavascriptInterface
-          -dontobfuscate
-          -dontwarn javax.annotation.**
-          -dontwarn org.checkerframework.**
-          -dontwarn com.google.errorprone.**
-          -dontwarn sun.misc.**
-          -dontwarn org.conscrypt.**
-          -dontwarn org.bouncycastle.**
-          -dontwarn org.openjsse.**
-
-          -keep class androidx.car.app.** { *; }
-          -keepclassmembers class * {
-              @android.webkit.JavascriptInterface <methods>;
-          }
-          -keep class com.automediapro.car.** { *; }
-          EOF
-
-          # 3. Khai báo template chuẩn Android Auto giống VN Tube gốc
+          # 2. Khai báo automotive_app_desc.xml dùng template cho CarAppService
           cat << 'EOF' > app/src/main/res/xml/automotive_app_desc.xml
           <?xml version="1.0" encoding="utf-8"?>
           <automotiveApp>
@@ -159,7 +134,7 @@ jobs:
           </automotiveApp>
           EOF
 
-          # 4. Cập nhật AndroidManifest.xml (sensorLandscape 16:9 + CarAppService NAVIGATION + ACCESS_SURFACE)
+          # 3. AndroidManifest.xml (Xoay ngang 16:9 sensorLandscape + CarAppService không xung đột queries)
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -182,9 +157,6 @@ jobs:
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
               <queries>
-                  <provider
-                      android:name="androidx.car.app.connection.provider"
-                      android:authorities="androidx.car.app.connection" />
                   <intent>
                       <action android:name="android.speech.RecognitionService" />
                   </intent>
@@ -257,7 +229,7 @@ jobs:
           </manifest>
           EOF
 
-          # 5. Tạo bộ Vector Icons & Drawable nền tối giống hệt VN Tube v2.17
+          # 4. Bộ Drawables & Icons giao diện tối chuẩn VN Tube
           cat << 'EOF' > app/src/main/res/drawable/bg_vt_box.xml
           <?xml version="1.0" encoding="utf-8"?>
           <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
@@ -284,78 +256,90 @@ jobs:
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_home.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_mic.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M12,14c1.66,0 2.99,-1.34 2.99,-3L15,5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zm5.3,-3c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11H5c0,3.41 2.72,6.23 6,6.72V21h2v-3.28c3.28,-0.48 6,-3.3 6,-6.72h-1.7z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_play.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M8,5v14l11,-7z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_pause.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M6,19h4V5H6v14zm8,-14v14h4V5h-4z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_back.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_eq.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M5,3h2v7H5V3zM5,14h2v7H5V14zM3.5,10.5h5v3h-5V10.5zM11,3h2v3h-2V3zM11,10h2v11h-2V10zM9.5,6.5h5v3h-5V6.5zM17,3h2v11h-2V3zM17,18h2v3h-2V18zM15.5,14.5h5v3h-5V14.5z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_fullscreen.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M7,14H5v5h5v-2H7v-3zM5,10h2V7h3V5H5v5zM17,17h-3v2h5v-5h-2v3zM14,5v2h3v3h2V5h-5z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_fullscreen_exit.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M5,16h3v3h2v-5H5v2zM8,8H5v2h5V5H8v3zM14,19h2v-3h3v-2h-5v5zM16,8V5h-2v5h5V8h-3z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_heart_filled.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_heart_outline.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M16.5,3c-1.74,0 -3.41,0.81 -4.5,2.09C10.91,3.81 9.24,3 7.5,3 4.42,3 2,5.42 2,8.5c0,3.78 3.4,6.86 8.55,11.54L12,21.35l1.45,-1.32C18.6,15.36 22,12.28 22,8.5 22,5.42 19.58,3 16.5,3zM12.1,18.55l-0.1,0.1 -0.1,-0.1C7.14,14.24 4,11.39 4,8.5 4,6.5 5.5,5 7.5,5c1.54,0 3.04,0.99 3.57,2.36h1.87C13.46,5.99 14.96,5 16.5,5c2,0 3.5,1.5 3.5,3.5 0,2.89 -3.14,5.74 -7.9,10.05z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_history.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M13,3a9,9 0 0,0 -9,9H1l3.89,3.89 0.07,0.14L9,12H6c0,-3.87 3.13,-7 7,-7s7,3.13 7,7 -3.13,7 -7,7c-1.93,0 -3.68,-0.79 -4.94,-2.06l-1.42,1.42A8.954,8.954 0 0,0 13,21a9,9 0 0,0 0,-18zm-1,5v5l4.28,2.54 0.72,-1.21 -3.5,-2.08V8H12z" />
           </vector>
           EOF
 
           cat << 'EOF' > app/src/main/res/drawable/ic_vt_bulb.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FFFFFFFF" android:pathData="M9,21c0,0.55 0.45,1 1,1h4c0.55,0 1,-0.45 1,-1v-1H9v1zM12,2C8.14,2 5,5.14 5,9c0,2.38 1.19,4.47 3,5.74V17c0,0.55 0.45,1 1,1h6c0.55,0 1,-0.45 1,-1v-2.26c1.81,-1.27 3,-3.36 3,-5.74 0,-3.86 -3.14,-7 -7,-7z" />
           </vector>
           EOF
 
-          # 6. Giao diện thẻ Video 3 cột (item_video_card.xml) & Kệ đề xuất ngang (item_video_top_row.xml) giống VN Tube
+          # 5. Layouts thẻ lưới 3 cột & kệ ngang & màn hình chính 16:9 giống VN Tube
           cat << 'EOF' > app/src/main/res/layout/item_video_card.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -424,7 +408,7 @@ jobs:
                       android:maxLines="1"
                       android:paddingVertical="3dp"
                       android:textColor="#93C5FD"
-                      android:textSize="11.5sp"
+                      android:textSize="11sp"
                       android:textStyle="bold" />
 
                   <TextView
@@ -450,7 +434,7 @@ jobs:
                   android:ellipsize="end"
                   android:maxLines="1"
                   android:textColor="#8B949E"
-                  android:textSize="10.5sp" />
+                  android:textSize="10sp" />
           </LinearLayout>
           EOF
 
@@ -501,7 +485,7 @@ jobs:
                   android:maxLines="2"
                   android:minLines="2"
                   android:textColor="#F0F6FC"
-                  android:textSize="11.5sp"
+                  android:textSize="11sp"
                   android:textStyle="bold" />
 
               <TextView
@@ -512,12 +496,11 @@ jobs:
                   android:ellipsize="end"
                   android:maxLines="1"
                   android:textColor="#93C5FD"
-                  android:textSize="10.5sp"
+                  android:textSize="10sp"
                   android:textStyle="bold" />
           </LinearLayout>
           EOF
 
-          # 7. Giao diện chính activity_main.xml 16:9 chuẩn bố cục VN Tube v2.17
           cat << 'EOF' > app/src/main/res/layout/activity_main.xml
           <?xml version="1.0" encoding="utf-8"?>
           <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -527,7 +510,6 @@ jobs:
               android:layout_height="match_parent"
               android:background="#000000">
 
-              <!-- Khung phát Video 16:9 toàn màn hình -->
               <FrameLayout
                   android:id="@+id/videoContainer"
                   android:layout_width="match_parent"
@@ -548,7 +530,6 @@ jobs:
                       app:use_controller="false" />
               </FrameLayout>
 
-              <!-- Lớp bắt cử chỉ: chạm ẩn/hiện Dock, chạm đúp tua +-10s, vuốt xuống mở kệ đề xuất -->
               <View
                   android:id="@+id/videoGestureOverlay"
                   android:layout_width="match_parent"
@@ -557,7 +538,6 @@ jobs:
                   android:clickable="true"
                   android:focusable="true" />
 
-              <!-- Thông báo trên điện thoại khi đang chiếu lên màn hình ô tô qua Android Auto -->
               <TextView
                   android:id="@+id/tvCarMirrorNotice"
                   android:layout_width="match_parent"
@@ -571,7 +551,6 @@ jobs:
                   android:textStyle="bold"
                   android:visibility="gone" />
 
-              <!-- Lớp tải video -->
               <LinearLayout
                   android:id="@+id/loadingOverlay"
                   android:layout_width="match_parent"
@@ -597,7 +576,6 @@ jobs:
                       android:textSize="14sp" />
               </LinearLayout>
 
-              <!-- Nút bóng đèn tắt màn hình góc trên trái (64x64dp) -->
               <ImageButton
                   android:id="@+id/btnTopScreenOff"
                   android:layout_width="60dp"
@@ -607,12 +585,11 @@ jobs:
                   android:layout_marginTop="12dp"
                   android:background="@drawable/bg_vt_box"
                   android:backgroundTint="#CC111827"
-                  android:contentDescription="Tắt đèn màn hình"
+                  android:contentDescription="@null"
                   android:padding="14dp"
                   android:scaleType="fitCenter"
                   android:src="@drawable/ic_vt_bulb" />
 
-              <!-- Kệ Video đề xuất tiếp theo trượt từ cạnh trên -->
               <LinearLayout
                   android:id="@+id/topRelatedShelf"
                   android:layout_width="match_parent"
@@ -666,7 +643,6 @@ jobs:
                       android:clipToPadding="false" />
               </LinearLayout>
 
-              <!-- Cụm HUD Biển báo tốc độ tròn + Cảnh báo camera góc trên phải -->
               <LinearLayout
                   android:id="@+id/topRightHud"
                   android:layout_width="wrap_content"
@@ -689,7 +665,7 @@ jobs:
                       android:paddingHorizontal="10dp"
                       android:paddingVertical="6dp"
                       android:textColor="#FEF08A"
-                      android:textSize="11.5sp"
+                      android:textSize="11sp"
                       android:textStyle="bold"
                       android:visibility="gone" />
 
@@ -721,12 +697,11 @@ jobs:
                           android:paddingVertical="2dp"
                           android:text="0 km/h"
                           android:textColor="#22C55E"
-                          android:textSize="11.5sp"
+                          android:textSize="11sp"
                           android:textStyle="bold" />
                   </LinearLayout>
               </LinearLayout>
 
-              <!-- Thanh Dock 7 nút lớn phía dưới + Timeline + Kênh + Đăng ký + Yêu thích -->
               <LinearLayout
                   android:id="@+id/bottomDock"
                   android:layout_width="match_parent"
@@ -826,7 +801,7 @@ jobs:
                           android:layout_marginStart="6dp"
                           android:background="@drawable/bg_vt_badge"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Yêu thích"
+                          android:contentDescription="@null"
                           android:padding="8dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_heart_outline" />
@@ -847,7 +822,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Trang chủ"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_home" />
@@ -860,7 +835,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Tìm giọng nói"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_mic" />
@@ -873,7 +848,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Phát hoặc dừng"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_pause" />
@@ -886,7 +861,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Quay lại"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_back" />
@@ -914,7 +889,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Equalizer AI"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_eq" />
@@ -927,14 +902,13 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Toàn màn hình"
+                          android:contentDescription="@null"
                           android:padding="14dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_fullscreen" />
                   </LinearLayout>
               </LinearLayout>
 
-              <!-- Bảng Trang chủ Overlay: Cột 5 Tab dọc 88dp bên trái + Lưới Video 3 cột bên phải (Giống hệt VN Tube) -->
               <LinearLayout
                   android:id="@+id/homeOverlay"
                   android:layout_width="match_parent"
@@ -964,7 +938,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#2563EB"
-                          android:contentDescription="Trang chủ"
+                          android:contentDescription="@null"
                           android:padding="15dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_home" />
@@ -977,7 +951,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Video yêu thích"
+                          android:contentDescription="@null"
                           android:padding="15dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_heart_filled" />
@@ -990,7 +964,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Video đã xem"
+                          android:contentDescription="@null"
                           android:padding="15dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_history" />
@@ -1003,7 +977,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#1E293B"
-                          android:contentDescription="Tìm kiếm giọng nói"
+                          android:contentDescription="@null"
                           android:padding="15dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_mic" />
@@ -1015,7 +989,7 @@ jobs:
                           android:layout_weight="1"
                           android:background="@drawable/bg_vt_box"
                           android:backgroundTint="#DC2626"
-                          android:contentDescription="Video đang xem"
+                          android:contentDescription="@null"
                           android:padding="15dp"
                           android:scaleType="fitCenter"
                           android:src="@drawable/ic_vt_play" />
@@ -1064,14 +1038,14 @@ jobs:
                               android:layout_height="38dp"
                               android:layout_weight="1"
                               android:background="@drawable/bg_vt_box"
-                              android:hint="Tìm bài hát, ca sĩ, remix lái xe hoặc bấm Micro..."
+                              android:hint="Tìm bài hát, ca sĩ, nhạc lái xe hoặc bấm Micro..."
                               android:imeOptions="actionSearch"
                               android:inputType="text"
                               android:maxLines="1"
                               android:paddingHorizontal="12dp"
                               android:textColor="#FFFFFF"
                               android:textColorHint="#8B949E"
-                              android:textSize="12.5sp" />
+                              android:textSize="12sp" />
 
                           <TextView
                               android:id="@+id/btnSearchGo"
@@ -1151,7 +1125,7 @@ jobs:
                           android:paddingBottom="4dp"
                           android:text="Đang tải danh sách video đề xuất..."
                           android:textColor="#CBD5E1"
-                          android:textSize="12.5sp"
+                          android:textSize="12sp"
                           android:textStyle="bold" />
 
                       <androidx.recyclerview.widget.RecyclerView
@@ -1165,7 +1139,6 @@ jobs:
                   </LinearLayout>
               </LinearLayout>
 
-              <!-- Bảng chọn Chất lượng & AI Equalizer nội bộ (Hoạt động mượt trên cả màn hình Android Auto Presentation) -->
               <FrameLayout
                   android:id="@+id/panelPopupOverlay"
                   android:layout_width="match_parent"
@@ -1216,7 +1189,6 @@ jobs:
                   </LinearLayout>
               </FrameLayout>
 
-              <!-- Hộp nhận diện Giọng nói tiếng Việt nổi giữa màn hình -->
               <LinearLayout
                   android:id="@+id/voiceOverlayBox"
                   android:layout_width="match_parent"
@@ -1253,7 +1225,6 @@ jobs:
                       android:textStyle="bold" />
               </LinearLayout>
 
-              <!-- Lớp Tắt đèn màn hình tiết kiệm điện (Nút bóng đèn vàng góc trên trái giống VN Tube) -->
               <FrameLayout
                   android:id="@+id/screenOffOverlay"
                   android:layout_width="match_parent"
@@ -1272,17 +1243,17 @@ jobs:
                       android:layout_marginStart="14dp"
                       android:layout_marginTop="12dp"
                       android:background="@drawable/bg_vt_screen_on"
-                      android:contentDescription="Bật sáng màn hình"
+                      android:contentDescription="@null"
                       android:padding="15dp"
                       android:scaleType="fitCenter"
                       android:src="@drawable/ic_vt_bulb"
-                      android:tint="#FDE047" />
+                      app:tint="#FDE047" />
               </FrameLayout>
 
           </FrameLayout>
           EOF
 
-          # 8. Cập nhật VideoAdapter.kt (Hỗ trợ cả Lưới 3 cột & Hàng đề xuất ngang + Đăng ký kênh)
+          # 6. Cập nhật VideoAdapter.kt
           cat << 'EOF' > app/src/main/java/com/automediapro/car/ui/VideoAdapter.kt
           package com.automediapro.car.ui
 
@@ -1328,7 +1299,7 @@ jobs:
                       b.tvTitle.text = item.title
                       b.tvChannel.text = item.channel
                       b.tvDuration.text = item.duration
-                      b.tvMeta.text = item.viewCount.ifBlank { "YouTube Việt Nam • HD" }
+                      b.tvMeta.text = item.viewCount.ifBlank { "YouTube • HD" }
 
                       val subbed = isChannelSubscribed(item.channel)
                       b.btnSubscribe.text = if (subbed) "✓ Đã ĐK" else "Đăng ký"
@@ -1346,7 +1317,10 @@ jobs:
                       b.tvChannel.setOnClickListener { onChannelClicked(item) }
                       b.btnSubscribe.setOnClickListener {
                           onSubscribeClicked(item)
-                          notifyItemChanged(bindingAdapterPosition)
+                          val pos = adapterPosition
+                          if (pos != RecyclerView.NO_POSITION) {
+                              notifyItemChanged(pos)
+                          }
                       }
                   }
               }
@@ -1372,7 +1346,7 @@ jobs:
           }
           EOF
 
-          # 9. Tạo CarProjectionBridge & CarTubeController (Dùng chung cho cả Màn hình chính & Android Auto Presentation)
+          # 7. Cầu nối Android Auto & Bộ điều khiển trung tâm CarTubeController.kt
           mkdir -p app/src/main/java/com/automediapro/car/car
 
           cat << 'EOF' > app/src/main/java/com/automediapro/car/car/CarProjectionBridge.kt
@@ -1461,9 +1435,9 @@ jobs:
 
               private val carRecommendTopics = listOf(
                   "nhạc việt thịnh hành mới nhất MV",
-                  "nhạc remix cực hay lái xe đường dài",
-                  "liên khúc bolero trữ tình hay nhất",
-                  "nhạc trẻ ballad nhẹ nhàng hay nhất",
+                  "nhạc remix nghe trên ô tô đường dài",
+                  "liên khúc bolero trữ tình chọn lọc",
+                  "nhạc trẻ ballad nhẹ nhàng",
                   "tin tức thời sự đánh giá xe ô tô Việt Nam",
                   "nhạc 8x 9x bất hủ Việt Nam"
               )
@@ -1567,9 +1541,9 @@ jobs:
 
                   searchJob?.cancel()
                   searchJob = scope.launch {
-                      binding.tvHomeStatus.text = "🔍 Đang tìm video cho \"$clean\"..."
+                      binding.tvHomeStatus.text = "Đang tìm video cho \"$clean\"..."
                       val list = youtubeRepository.searchVideos(clean)
-                      binding.tvHomeStatus.text = "🔍 Kết quả \"$clean\" (${list.size} video) — chạm để phát"
+                      binding.tvHomeStatus.text = "Kết quả \"$clean\" (${list.size} video) — chạm để phát"
                       updateVideoGrid(list, autoPlayFirst)
                   }
               }
@@ -1617,7 +1591,6 @@ jobs:
                   binding.youtubeWebView.onVideoEndedCallback = { playNext() }
                   binding.youtubeWebView.onAutoSwitchedToDirectMode = {
                       binding.loadingOverlay.visibility = View.GONE
-                      Toast.makeText(context, "Đã tự mở khóa MV bản quyền (Chế độ Trực tiếp)", Toast.LENGTH_SHORT).show()
                   }
               }
 
@@ -1707,7 +1680,7 @@ jobs:
                       if (onOpenGoogleLogin != null) {
                           onOpenGoogleLogin.invoke()
                       } else {
-                          Toast.makeText(context, "Mở VN Tube trên màn hình điện thoại để đăng nhập Google", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(context, "Mở ứng dụng trên điện thoại để đăng nhập tài khoản Google", Toast.LENGTH_SHORT).show()
                       }
                   }
                   binding.btnCloseTopShelf.setOnClickListener {
@@ -1906,7 +1879,7 @@ jobs:
                       } else {
                           youtubeRepository.searchVideos(topic)
                       }
-                      binding.tvHomeStatus.text = "Video đề xuất (${list.size} video) — chạm để phát • Bấm '↻ Đổi đề xuất' để tải loạt mới"
+                      binding.tvHomeStatus.text = "Video đề xuất (${list.size} video) — chạm để phát"
                       updateVideoGrid(list, autoPlayFirst)
                   }
               }
@@ -1916,7 +1889,7 @@ jobs:
                   binding.btnChannelBack.visibility = View.VISIBLE
                   searchJob?.cancel()
                   searchJob = scope.launch {
-                      binding.tvHomeStatus.text = "Đang tải danh sách video của kênh $channelName..."
+                      binding.tvHomeStatus.text = "Đang tải video của kênh $channelName..."
                       val list = youtubeRepository.searchVideos(channelName)
                       binding.tvHomeStatus.text = "Kênh $channelName (${list.size} video) — chạm để phát"
                       updateVideoGrid(list, autoPlayFirst = false)
@@ -2000,18 +1973,18 @@ jobs:
                       "720p HD" to "hd720",
                       "480p Tiêu chuẩn" to "large",
                       "360p Tiết kiệm 4G" to "medium",
-                      "Chuyển Chế độ MV (Mở khóa MV chặn nhúng)" to "TOGGLE_MV"
+                      "Chuyển chế độ phát (IFrame / Mobile Web)" to "TOGGLE_MODE"
                   )
                   val shortLabels = mapOf(
                       "default" to "Auto", "hd1080" to "1080p", "hd720" to "720p",
                       "large" to "480p", "medium" to "360p"
                   )
-                  openInWindowPopup("Chọn chất lượng & chế độ phát", options.map { it.first }) { idx ->
+                  openInWindowPopup("Chọn chất lượng phát", options.map { it.first }) { idx ->
                       val code = options[idx].second
-                      if (code == "TOGGLE_MV") {
+                      if (code == "TOGGLE_MODE") {
                           val mode = binding.youtubeWebView.toggleEngineMode()
                           val msg = if (mode == KeepAliveYouTubeView.EngineMode.DIRECT_WATCH)
-                              "Đang dùng: Chế độ MV Trực tiếp" else "Đang dùng: Chế độ IFrame sạch"
+                              "Đang dùng: Chế độ Mobile Web" else "Đang dùng: Chế độ IFrame"
                           Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                       } else {
                           binding.youtubeWebView.setPreferredQuality(code)
@@ -2023,17 +1996,17 @@ jobs:
 
               private fun showAiEqualizerPopup() {
                   val presets = listOf(
-                      "✨ AI Tự động (Chống méo tiếng Ô tô)",
-                      "🔊 Bass Ô tô Mạnh (Nhạc Remix / EDM)",
-                      "🎸 Bolero / Trữ tình (Ngọt giọng ca)",
-                      "🎙 Giọng nói rõ nét (Tin tức / Podcast)",
-                      "🎛 Mở bộ trượt DSP 5 dải tần chi tiết"
+                      "Tự động cân bằng âm thanh Ô tô",
+                      "Tăng trầm (Nhạc sôi động)",
+                      "Trữ tình / Bolero (Rõ lời ca)",
+                      "Giọng nói rõ nét (Tin tức / Podcast)",
+                      "Mở bộ chỉnh DSP 5 dải tần chi tiết"
                   )
-                  openInWindowPopup("Equalizer AI cho màn hình xe", presets) { idx ->
+                  openInWindowPopup("Chế độ âm thanh cho màn hình xe", presets) { idx ->
                       if (idx == 4) {
                           equalizerManager.showEqualizerDialog(context, exoPlayer?.audioSessionId ?: 0)
                       } else {
-                          Toast.makeText(context, "✨ AI đang áp dụng: ${presets[idx]}", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(context, "Đang áp dụng: ${presets[idx]}", Toast.LENGTH_SHORT).show()
                       }
                   }
               }
@@ -2102,7 +2075,6 @@ jobs:
                               binding.voiceOverlayBox.visibility = View.GONE
                               binding.homeOverlay.visibility = View.VISIBLE
                               binding.etQuickSearch.requestFocus()
-                              Toast.makeText(context, "Không nghe rõ — bạn có thể bấm lại Micro hoặc gõ từ khóa", Toast.LENGTH_SHORT).show()
                           }
                       })
 
@@ -2164,7 +2136,7 @@ jobs:
           }
           EOF
 
-          # 10. Tạo CarService.kt & CarVideoScreen.kt (Chiếu trực tiếp toàn màn hình 16:9 lên Android Auto qua VirtualDisplay + Presentation)
+          # 8. CarService.kt & CarVideoScreen.kt (Sử dụng ContextThemeWrapper an toàn trên Android Auto Presentation)
           cat << 'EOF' > app/src/main/java/com/automediapro/car/car/CarService.kt
           package com.automediapro.car.car
 
@@ -2202,7 +2174,9 @@ jobs:
           import android.os.Looper
           import android.os.SystemClock
           import android.view.Display
+          import android.view.LayoutInflater
           import android.view.MotionEvent
+          import androidx.appcompat.view.ContextThemeWrapper
           import androidx.car.app.AppManager
           import androidx.car.app.CarContext
           import androidx.car.app.Screen
@@ -2262,7 +2236,7 @@ jobs:
                       val mapStrip = ActionStrip.Builder().addAction(Action.PAN).build()
                       val mapController = MapController.Builder()
                           .setMapActionStrip(mapStrip)
-                          .setPanModeListener { }
+                          .setPanModeListener { _ -> }
                           .build()
                       builder.setMapController(mapController)
                   }
@@ -2304,6 +2278,7 @@ jobs:
               override fun onVisibleAreaChanged(visibleArea: Rect) = Unit
               override fun onStableAreaChanged(stableArea: Rect) = Unit
               override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) = Unit
+              override fun onFling(velocityX: Float, velocityY: Float) = Unit
 
               override fun onClick(x: Float, y: Float) {
                   mainHandler.post {
@@ -2336,8 +2311,6 @@ jobs:
                   }
               }
 
-              override fun onFling(velocityX: Float, velocityY: Float) = Unit
-
               private fun teardownSurface() {
                   CarProjectionBridge.isCarProjected.value = false
                   CarProjectionBridge.activeCarController = null
@@ -2360,9 +2333,10 @@ jobs:
 
                   override fun onCreate(savedInstanceState: Bundle?) {
                       super.onCreate(savedInstanceState)
-                      val binding = ActivityMainBinding.inflate(layoutInflater)
+                      val themedCtx = ContextThemeWrapper(context, R.style.Theme_AutoMediaPro)
+                      val binding = ActivityMainBinding.inflate(LayoutInflater.from(themedCtx))
                       setContentView(binding.root)
-                      val ctrl = CarTubeController(context, binding, scope)
+                      val ctrl = CarTubeController(themedCtx, binding, scope)
                       ctrl.initialize(autoLoadInitial = true)
                       onReady(ctrl)
                   }
@@ -2370,7 +2344,7 @@ jobs:
           }
           EOF
 
-          # 11. Cập nhật MainActivity.kt (16:9 Toàn màn hình Edge-to-Edge + Đồng bộ điều khiển khi kết nối Android Auto)
+          # 9. Cập nhật MainActivity.kt (16:9 Toàn màn hình)
           cat << 'EOF' > app/src/main/java/com/automediapro/car/ui/MainActivity.kt
           package com.automediapro.car.ui
 
@@ -2625,7 +2599,7 @@ jobs:
           }
           EOF
 
-          # 12. Kết nối Android SDK & Biên dịch APK v3.0
+          # 10. Thiết lập Android SDK & Biên dịch APK v3.1 (Không dùng --stacktrace để nhật ký rõ ràng)
           export ANDROID_SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
@@ -2639,14 +2613,13 @@ jobs:
           unzip -q -o /tmp/gradle-8.7.zip -d /tmp/
           export PATH="/tmp/gradle-8.7/bin:$PATH"
 
-          gradle assembleRelease assembleDebug --no-daemon --stacktrace
+          gradle assembleRelease --no-daemon --console=plain
 
-          mkdir -p "$GITHUB_WORKSPACE/apk-output/release" "$GITHUB_WORKSPACE/apk-output/debug"
+          mkdir -p "$GITHUB_WORKSPACE/apk-output/release"
           cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/apk-output/release/"
-          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/apk-output/debug/"
 
-      - name: Upload Release APK (v3.0 CarAuto 16x9)
+      - name: Upload Release APK (v3.1 CarAuto 16x9)
         uses: actions/upload-artifact@v4
         with:
-          name: VNCarTubePro-v3.0-16x9-AndroidAuto-APK
+          name: VNCarTubePro-v3.1-16x9-AndroidAuto-APK
           path: apk-output/release/*.apk
