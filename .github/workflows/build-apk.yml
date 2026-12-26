@@ -1,4 +1,4 @@
-name: Build VNCarTubePro v3.2 APK
+name: Build VNCarTubePro v4.0 (Bilingual Car Voice Pro)
 
 on:
   push:
@@ -18,7 +18,7 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Build Release APK
+      - name: Upgrade to v4.0 Bilingual Car Voice & Build APK
         run: |
           set -eo pipefail
           BUILD_WS="/tmp/clean_ws"
@@ -26,6 +26,7 @@ jobs:
 
           ZIP_FILE=$(ls -t ./*.zip 2>/dev/null | head -n 1 || true)
           if [ -n "$ZIP_FILE" ]; then
+            echo "Giải nén mã nguồn từ: $ZIP_FILE"
             unzip -q -o "$ZIP_FILE" -d "$BUILD_WS"
             SEARCH_DIR="$BUILD_WS"
           else
@@ -34,8 +35,1030 @@ jobs:
 
           MANIFEST_FILE=$(find "$SEARCH_DIR" -maxdepth 6 -path "*/app/src/main/AndroidManifest.xml" -print -quit)
           PROJECT_DIR=$(cd "$(dirname "$MANIFEST_FILE")/../../.." && pwd)
-          cd "$PROJECT_DIR"
 
+          cat << 'PYEOF' > /tmp/upgrade_v40.py
+          import sys, re, pathlib
+
+          proj = pathlib.Path(sys.argv[1])
+
+          # 1. Cập nhật app/build.gradle.kts (thêm app-projected:1.4.0 cho Micro ô tô CarAudioRecord)
+          gradle_p = proj / "app/build.gradle.kts"
+          g = gradle_p.read_text(encoding="utf-8")
+          g = re.sub(r'versionCode\s*=\s*\d+', 'versionCode = 400', g)
+          g = re.sub(r'versionName\s*=\s*"[^"]+"', 'versionName = "4.0-VoicePro"', g)
+          if "app-projected" not in g:
+              g = g.replace(
+                  'implementation("androidx.car.app:app:1.4.0")',
+                  'implementation("androidx.car.app:app:1.4.0")\n    implementation("androidx.car.app:app-projected:1.4.0")'
+              )
+          gradle_p.write_text(g, encoding="utf-8")
+
+          # 2. Tạo CarVoiceSearchManager.kt (Micro ô tô + Song ngữ Việt/Anh + Tạm ngắt nhạc + Chốt nhanh)
+          voice_mgr_p = proj / "app/src/main/java/com/automediapro/car/player/CarVoiceSearchManager.kt"
+          voice_mgr_p.write_text('''package com.automediapro.car.player
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioAttributes
+          import android.media.AudioFocusRequest
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.os.SystemClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import androidx.car.app.CarContext
+          import androidx.car.app.media.CarAudioRecord
+          import androidx.core.content.ContextCompat
+          import kotlin.math.log10
+          import kotlin.math.sqrt
+
+          enum class VoiceLangMode(val prefKey: String, val badgeText: String) {
+              BILINGUAL("bilingual", "🌐 Việt + Anh (Tự động)"),
+              VIETNAMESE("vi", "🇻🇳 Tiếng Việt"),
+              ENGLISH("en", "🇺🇸 English")
+          }
+
+          class CarVoiceSearchManager(
+              context: Context,
+              private val carContextProvider: () -> CarContext?,
+              private val onStateChanged: (isListening: Boolean, statusTitle: String, micSourceBadge: String) -> Unit,
+              private val onTranscriptUpdated: (liveText: String) -> Unit,
+              private val onLevelChanged: (normalizedLevel: Float) -> Unit,
+              private val onFinalResult: (bestQuery: String, alternatives: List<String>) -> Unit,
+              private val onErrorState: (friendlyMessage: String) -> Unit
+          ) {
+              private val appContext: Context = context.applicationContext
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+              private val prefs = appContext.getSharedPreferences("vntube_voice_prefs", Context.MODE_PRIVATE)
+
+              var langMode: VoiceLangMode = loadSavedLangMode()
+                  private set
+
+              var isListening: Boolean = false
+                  private set
+
+              private var speechRecognizer: SpeechRecognizer? = null
+              private var audioFocusRequest: AudioFocusRequest? = null
+              private var carAudioRecord: CarAudioRecord? = null
+              private var pipeWritePfd: ParcelFileDescriptor? = null
+              private var pipeReadPfd: ParcelFileDescriptor? = null
+
+              @Volatile
+              private var isPipeStreaming: Boolean = false
+
+              private var sessionToken: Long = 0L
+              private var latestPartialText: String = ""
+              private var lastPartialUpdateElapsedMs: Long = 0L
+              private var hasDetectedSpeechInSession: Boolean = false
+              private var usedCarMicInCurrentAttempt: Boolean = false
+
+              private val hardTimeoutRunnable = Runnable {
+                  if (!isListening) return@Runnable
+                  if (latestPartialText.trim().length >= 2) {
+                      finishNowWithCurrentTranscript()
+                  } else {
+                      stopInternal(abandonFocus = true)
+                      isListening = false
+                      onErrorState("Chưa nghe rõ giọng nói — bấm '↻ Nói lại' hoặc chọn 🇻🇳 / 🇺🇸 bên trên")
+                  }
+              }
+
+              private val silenceFinalizeRunnable = Runnable {
+                  if (!isListening) return@Runnable
+                  val elapsed = SystemClock.elapsedRealtime() - lastPartialUpdateElapsedMs
+                  if (latestPartialText.trim().length >= 2 && elapsed >= 1250L) {
+                      closeCarMicPipeOnly()
+                      try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                      val expectedToken = sessionToken
+                      mainHandler.postDelayed({
+                          if (isListening && sessionToken == expectedToken && latestPartialText.trim().length >= 2) {
+                              deliverSuccess(listOf(latestPartialText.trim()))
+                          }
+                      }, 650L)
+                  }
+              }
+
+              fun setLanguageMode(mode: VoiceLangMode, restartIfActive: Boolean = true) {
+                  langMode = mode
+                  prefs.edit().putString("voice_lang_mode", mode.prefKey).apply()
+                  if (restartIfActive) startListening(allowCarMic = true)
+              }
+
+              fun hasRecordPermission(): Boolean {
+                  return ContextCompat.checkSelfPermission(
+                      appContext, Manifest.permission.RECORD_AUDIO
+                  ) == PackageManager.PERMISSION_GRANTED
+              }
+
+              fun requestCarMicPermissionIfAvailable(onGranted: () -> Unit, onDenied: () -> Unit): Boolean {
+                  val carCtx = carContextProvider() ?: return false
+                  return try {
+                      carCtx.requestPermissions(listOf(Manifest.permission.RECORD_AUDIO)) { granted, _ ->
+                          mainHandler.post {
+                              if (granted.contains(Manifest.permission.RECORD_AUDIO)) onGranted() else onDenied()
+                          }
+                      }
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              fun startListening(allowCarMic: Boolean = true) {
+                  mainHandler.post {
+                      stopInternal(abandonFocus = false)
+                      sessionToken++
+                      val currentToken = sessionToken
+
+                      if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                          isListening = false
+                          abandonAudioFocus()
+                          onErrorState("Điện thoại chưa bật dịch vụ Google Voice / Speech Services")
+                          return@post
+                      }
+
+                      acquireExclusiveSpeechAudioFocus()
+                      playStartCueTone()
+
+                      latestPartialText = ""
+                      lastPartialUpdateElapsedMs = SystemClock.elapsedRealtime()
+                      hasDetectedSpeechInSession = false
+                      isListening = true
+
+                      val carCtx = if (allowCarMic) carContextProvider() else null
+                      val carPipeRead = if (carCtx != null && Build.VERSION.SDK_INT >= 33 && hasRecordPermission()) {
+                          startCarCabinMicPipe(carCtx, currentToken)
+                      } else null
+                      usedCarMicInCurrentAttempt = (carPipeRead != null)
+
+                      val micBadge = if (usedCarMicInCurrentAttempt) {
+                          "🎙 Micro Ô tô • ${langMode.badgeText}"
+                      } else {
+                          "🎙 Micro Thiết bị • ${langMode.badgeText}"
+                      }
+                      onStateChanged(true, "🎤 Đang nghe... Đọc tên bài hát, ca sĩ (Tiếng Việt / Tiếng Anh)", micBadge)
+                      onTranscriptUpdated("...")
+                      onLevelChanged(0.12f)
+
+                      try {
+                          val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+                          speechRecognizer = sr
+                          sr.setRecognitionListener(createListener(currentToken))
+                          sr.startListening(buildRecognizerIntent(carPipeRead))
+
+                          mainHandler.removeCallbacks(hardTimeoutRunnable)
+                          mainHandler.postDelayed(hardTimeoutRunnable, 11_000L)
+                      } catch (_: Exception) {
+                          stopInternal(abandonFocus = true)
+                          isListening = false
+                          onErrorState("Không mở được bộ nhận diện — bấm '↻ Nói lại' để thử lại")
+                      }
+                  }
+              }
+
+              fun finishNowWithCurrentTranscript() {
+                  mainHandler.post {
+                      val currentText = latestPartialText.trim()
+                      if (currentText.isNotEmpty() && currentText != "...") {
+                          deliverSuccess(listOf(currentText))
+                      } else {
+                          closeCarMicPipeOnly()
+                          try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                      }
+                  }
+              }
+
+              fun cancelListening() {
+                  mainHandler.post {
+                      sessionToken++
+                      isListening = false
+                      stopInternal(abandonFocus = true)
+                      onLevelChanged(0f)
+                  }
+              }
+
+              fun release() {
+                  cancelListening()
+              }
+
+              private fun buildRecognizerIntent(carMicReadPfd: ParcelFileDescriptor?): Intent {
+                  return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                      putExtra("android.speech.extra.ENABLE_BIASING_DEVICE_CONTEXT", true)
+                      putExtra("android.speech.extra.HIDE_PARTIAL_TRAILING_PUNCTUATION", true)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1600L)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
+
+                      when (langMode) {
+                          VoiceLangMode.BILINGUAL -> {
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN")
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "vi-VN")
+                              putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+                              putExtra("android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES", arrayListOf("vi-VN", "en-US"))
+                              putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "quick_response")
+                              putExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", arrayListOf("vi-VN", "en-US"))
+                          }
+                          VoiceLangMode.VIETNAMESE -> {
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN")
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "vi-VN")
+                          }
+                          VoiceLangMode.ENGLISH -> {
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-US")
+                              putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "balanced")
+                              putExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", arrayListOf("en-US", "vi-VN"))
+                          }
+                      }
+
+                      if (carMicReadPfd != null && Build.VERSION.SDK_INT >= 33) {
+                          putExtra("android.speech.extra.AUDIO_SOURCE", carMicReadPfd)
+                          putExtra("android.speech.extra.AUDIO_SOURCE_SAMPLING_RATE", CarAudioRecord.AUDIO_CONTENT_SAMPLING_RATE)
+                          putExtra("android.speech.extra.AUDIO_SOURCE_CHANNEL_COUNT", 1)
+                          putExtra("android.speech.extra.AUDIO_SOURCE_ENCODING", AudioFormat.ENCODING_PCM_16BIT)
+                      }
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun startCarCabinMicPipe(carCtx: CarContext, token: Long): ParcelFileDescriptor? {
+                  return try {
+                      val record = CarAudioRecord.create(carCtx)
+                      val pipe = ParcelFileDescriptor.createPipe()
+                      val readSide = pipe[0]
+                      val writeSide = pipe[1]
+                      record.startRecording()
+                      carAudioRecord = record
+                      pipeReadPfd = readSide
+                      pipeWritePfd = writeSide
+                      isPipeStreaming = true
+
+                      Thread({
+                          val outStream = ParcelFileDescriptor.AutoCloseOutputStream(writeSide)
+                          val buf = ByteArray(CarAudioRecord.AUDIO_CONTENT_BUFFER_SIZE.coerceAtLeast(512))
+                          val startedMs = SystemClock.elapsedRealtime()
+                          var nonZeroSeen = false
+                          var lastEnergyMs = startedMs
+                          try {
+                              while (isPipeStreaming) {
+                                  val n = record.read(buf, 0, buf.size)
+                                  if (n < 0) break
+                                  if (n == 0) continue
+                                  outStream.write(buf, 0, n)
+                                  val norm = computePcm16Level(buf, n)
+                                  if (norm > 0.03f) nonZeroSeen = true
+                                  if (norm > 0.16f) lastEnergyMs = SystemClock.elapsedRealtime()
+                                  mainHandler.post {
+                                      if (isListening && sessionToken == token) onLevelChanged(norm)
+                                  }
+                                  val now = SystemClock.elapsedRealtime()
+                                  if (!nonZeroSeen && now - startedMs > 1700L) {
+                                      mainHandler.post {
+                                          if (isListening && sessionToken == token && latestPartialText.isBlank()) {
+                                              startListening(allowCarMic = false)
+                                          }
+                                      }
+                                      break
+                                  }
+                                  if (hasDetectedSpeechInSession && now - lastEnergyMs > 1350L && now - lastPartialUpdateElapsedMs > 1250L) {
+                                      break
+                                  }
+                              }
+                          } catch (_: Exception) {
+                          } finally {
+                              try { outStream.close() } catch (_: Exception) {}
+                              try { record.stopRecording() } catch (_: Exception) {}
+                          }
+                      }, "VNCarMicPipe").start()
+                      readSide
+                  } catch (_: Exception) {
+                      closeCarMicPipeOnly()
+                      null
+                  }
+              }
+
+              private fun computePcm16Level(buf: ByteArray, length: Int): Float {
+                  val count = length / 2
+                  if (count <= 0) return 0f
+                  var sumSq = 0.0
+                  var i = 0
+                  while (i + 1 < length) {
+                      val sample = (buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)
+                      sumSq += sample.toDouble() * sample.toDouble()
+                      i += 2
+                  }
+                  val rms = sqrt(sumSq / count)
+                  if (rms <= 1.0) return 0.02f
+                  val db = 20.0 * log10(rms / 32768.0)
+                  return (((db + 52.0) / 42.0).toFloat()).coerceIn(0.05f, 1.0f)
+              }
+
+              private fun createListener(token: Long): RecognitionListener {
+                  return object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {
+                          if (sessionToken != token || !isListening) return
+                          val badge = if (usedCarMicInCurrentAttempt) "🎙 Micro Ô tô • ${langMode.badgeText}" else "🎙 Micro sẵn sàng • ${langMode.badgeText}"
+                          onStateChanged(true, "🎤 Mời bạn đọc tên bài hát, ca sĩ (Việt hoặc Anh)", badge)
+                      }
+                      override fun onBeginningOfSpeech() {
+                          if (sessionToken == token && isListening) hasDetectedSpeechInSession = true
+                      }
+                      override fun onRmsChanged(rmsdB: Float) {
+                          if (sessionToken != token || !isListening || usedCarMicInCurrentAttempt) return
+                          onLevelChanged(((rmsdB + 2f) / 12f).coerceIn(0.08f, 1.0f))
+                      }
+                      override fun onBufferReceived(buffer: ByteArray?) = Unit
+                      override fun onEndOfSpeech() {
+                          if (sessionToken != token || !isListening) return
+                          closeCarMicPipeOnly()
+                          onStateChanged(true, "Đang tìm kết quả trên YouTube...", "⏳ Đang xử lý • ${langMode.badgeText}")
+                      }
+                      override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                      override fun onPartialResults(partialResults: Bundle?) {
+                          if (sessionToken != token || !isListening) return
+                          val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                              ?.firstOrNull()?.trim().orEmpty()
+                          if (part.isNotBlank()) {
+                              hasDetectedSpeechInSession = true
+                              if (part != latestPartialText) {
+                                  latestPartialText = part
+                                  lastPartialUpdateElapsedMs = SystemClock.elapsedRealtime()
+                                  onTranscriptUpdated(part)
+                              }
+                              mainHandler.removeCallbacks(silenceFinalizeRunnable)
+                              mainHandler.postDelayed(silenceFinalizeRunnable, 1350L)
+                          }
+                      }
+
+                      override fun onResults(results: Bundle?) {
+                          if (sessionToken != token || !isListening) return
+                          val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                              ?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                          if (list.isNotEmpty()) {
+                              deliverSuccess(list)
+                          } else if (latestPartialText.trim().isNotEmpty()) {
+                              deliverSuccess(listOf(latestPartialText.trim()))
+                          } else {
+                              handleFailure(SpeechRecognizer.ERROR_NO_MATCH, token)
+                          }
+                      }
+
+                      override fun onError(error: Int) {
+                          if (sessionToken == token && isListening) handleFailure(error, token)
+                      }
+                  }
+              }
+
+              private fun handleFailure(error: Int, token: Long) {
+                  val captured = latestPartialText.trim()
+                  if (captured.length >= 2) {
+                      deliverSuccess(listOf(captured))
+                      return
+                  }
+                  if (usedCarMicInCurrentAttempt && error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                      startListening(allowCarMic = false)
+                      return
+                  }
+                  stopInternal(abandonFocus = true)
+                  if (sessionToken != token) return
+                  isListening = false
+                  onLevelChanged(0f)
+                  val msg = when (error) {
+                      SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                          "Chưa cấp quyền Micro — hãy mở ứng dụng trên điện thoại để cấp quyền"
+                      SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                          "Mạng chậm khi nhận diện giọng nói — bấm '↻ Nói lại'"
+                      else ->
+                          "Chưa nghe rõ câu tìm kiếm — bấm '↻ Nói lại' hoặc chọn 🇻🇳 / 🇺🇸"
+                  }
+                  onErrorState(msg)
+              }
+
+              private fun deliverSuccess(candidates: List<String>) {
+                  val cleaned = candidates.map { cleanQuery(it) }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+                  val primary = cleaned.firstOrNull() ?: candidates.firstOrNull().orEmpty().trim()
+                  val others = cleaned.drop(1).take(3)
+                  isListening = false
+                  stopInternal(abandonFocus = true)
+                  onLevelChanged(0f)
+                  if (primary.isNotBlank()) onFinalResult(primary, others)
+                  else onErrorState("Chưa nghe rõ từ khóa — bấm '↻ Nói lại'")
+              }
+
+              private fun cleanQuery(raw: String): String {
+                  var s = raw.trim()
+                  val prefixes = listOf("tìm kiếm bài hát ", "tìm kiếm video ", "tìm kiếm ", "tìm bài hát ", "tìm video ", "search for ")
+                  for (p in prefixes) {
+                      if (s.startsWith(p, ignoreCase = true) && s.length > p.length + 2) {
+                          s = s.substring(p.length).trim()
+                          break
+                      }
+                  }
+                  return s
+              }
+
+              private fun acquireExclusiveSpeechAudioFocus() {
+                  try {
+                      val attrs = AudioAttributes.Builder()
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                          .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                          .build()
+                      val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                          .setAudioAttributes(attrs)
+                          .setOnAudioFocusChangeListener { }
+                          .build()
+                      audioFocusRequest = req
+                      audioManager.requestAudioFocus(req)
+                  } catch (_: Exception) {}
+              }
+
+              private fun abandonAudioFocus() {
+                  try { audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) } } catch (_: Exception) {}
+                  audioFocusRequest = null
+              }
+
+              private fun playStartCueTone() {
+                  try {
+                      val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+                      tg.startTone(ToneGenerator.TONE_PROP_BEEP, 85)
+                      mainHandler.postDelayed({ try { tg.release() } catch (_: Exception) {} }, 160L)
+                  } catch (_: Exception) {}
+              }
+
+              private fun closeCarMicPipeOnly() {
+                  isPipeStreaming = false
+                  try { carAudioRecord?.stopRecording() } catch (_: Exception) {}
+                  carAudioRecord = null
+                  try { pipeWritePfd?.close() } catch (_: Exception) {}
+                  pipeWritePfd = null
+                  try { pipeReadPfd?.close() } catch (_: Exception) {}
+                  pipeReadPfd = null
+              }
+
+              private fun stopInternal(abandonFocus: Boolean) {
+                  mainHandler.removeCallbacks(hardTimeoutRunnable)
+                  mainHandler.removeCallbacks(silenceFinalizeRunnable)
+                  closeCarMicPipeOnly()
+                  try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                  try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                  speechRecognizer = null
+                  if (abandonFocus) abandonAudioFocus()
+              }
+
+              private fun loadSavedLangMode(): VoiceLangMode {
+                  val saved = prefs.getString("voice_lang_mode", VoiceLangMode.BILINGUAL.prefKey)
+                  return VoiceLangMode.values().firstOrNull { it.prefKey == saved } ?: VoiceLangMode.BILINGUAL
+              }
+          }
+          '''.replace("\n          ", "\n").lstrip(), encoding="utf-8")
+
+          # 3. Cập nhật activity_main.xml (Nút 🎤 Nói, hàng gợi ý từ khóa song ngữ & Hộp thoại Giọng nói mới)
+          xml_p = proj / "app/src/main/res/layout/activity_main.xml"
+          ax = xml_p.read_text(encoding="utf-8")
+          assert 'android:id="@+id/btnCarKeyboard"' in ax
+          ax = ax.replace(
+              '<TextView\n                    android:id="@+id/btnCarKeyboard"',
+              '''<TextView
+                              android:id="@+id/btnHeaderVoice"
+                              android:layout_width="wrap_content"
+                              android:layout_height="38dp"
+                              android:layout_marginStart="4dp"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#7C3AED"
+                              android:gravity="center"
+                              android:paddingHorizontal="10dp"
+                              android:text="🎤 Nói"
+                              android:textColor="#FFFFFF"
+                              android:textSize="11.5sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnCarKeyboard"''',
+              1
+          )
+          ax = ax.replace(
+              '<TextView\n                android:id="@+id/tvHomeStatus"',
+              '''<HorizontalScrollView
+                          android:id="@+id/voiceCandidatesBar"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:paddingHorizontal="10dp"
+                          android:paddingBottom="4dp"
+                          android:scrollbars="none"
+                          android:visibility="gone">
+                          <LinearLayout
+                              android:id="@+id/voiceCandidatesContainer"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:gravity="center_vertical"
+                              android:orientation="horizontal" />
+                      </HorizontalScrollView>
+
+                      <TextView
+                          android:id="@+id/tvHomeStatus"''',
+              1
+          )
+          new_voice_overlay = '''<FrameLayout
+                  android:id="@+id/voiceOverlayBox"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="#CC050811"
+                  android:clickable="true"
+                  android:elevation="28dp"
+                  android:focusable="true"
+                  android:visibility="gone">
+
+                  <LinearLayout
+                      android:id="@+id/voiceDialogCard"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="center"
+                      android:layout_marginHorizontal="32dp"
+                      android:background="@drawable/bg_vt_box"
+                      android:backgroundTint="#F50F172A"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:gravity="center_horizontal"
+                      android:orientation="vertical"
+                      android:paddingHorizontal="20dp"
+                      android:paddingVertical="16dp">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal">
+
+                          <TextView
+                              android:id="@+id/tvVoiceMicBadge"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:ellipsize="end"
+                              android:maxLines="1"
+                              android:text="🎙 Micro Ô tô sẵn sàng"
+                              android:textColor="#38BDF8"
+                              android:textSize="12.5sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceLangBilingual"
+                              android:layout_width="wrap_content"
+                              android:layout_height="36dp"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#2563EB"
+                              android:gravity="center"
+                              android:paddingHorizontal="12dp"
+                              android:text="🌐 Việt + Anh"
+                              android:textColor="#FFFFFF"
+                              android:textSize="12sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceLangVi"
+                              android:layout_width="wrap_content"
+                              android:layout_height="36dp"
+                              android:layout_marginStart="6dp"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#1E293B"
+                              android:gravity="center"
+                              android:paddingHorizontal="12dp"
+                              android:text="🇻🇳 Tiếng Việt"
+                              android:textColor="#FFFFFF"
+                              android:textSize="12sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceLangEn"
+                              android:layout_width="wrap_content"
+                              android:layout_height="36dp"
+                              android:layout_marginStart="6dp"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#1E293B"
+                              android:gravity="center"
+                              android:paddingHorizontal="12dp"
+                              android:text="🇺🇸 English"
+                              android:textColor="#FFFFFF"
+                              android:textSize="12sp"
+                              android:textStyle="bold" />
+                      </LinearLayout>
+
+                      <TextView
+                          android:id="@+id/tvVoiceTitle"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:gravity="center"
+                          android:text="🎤 Mời bạn đọc tên bài hát, ca sĩ (Tiếng Việt hoặc Tiếng Anh)"
+                          android:textColor="#93C5FD"
+                          android:textSize="15.5sp"
+                          android:textStyle="bold" />
+
+                      <FrameLayout
+                          android:id="@+id/voiceLevelTrack"
+                          android:layout_width="280dp"
+                          android:layout_height="8dp"
+                          android:layout_marginTop="8dp"
+                          android:background="@drawable/bg_vt_badge"
+                          android:backgroundTint="#1E293B">
+
+                          <View
+                              android:id="@+id/voiceLevelFill"
+                              android:layout_width="40dp"
+                              android:layout_height="match_parent"
+                              android:layout_gravity="center"
+                              android:background="@drawable/bg_vt_badge"
+                              android:backgroundTint="#22C55E" />
+                      </FrameLayout>
+
+                      <TextView
+                          android:id="@+id/tvVoiceContent"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:background="@drawable/bg_vt_box"
+                          android:backgroundTint="#1E293B"
+                          android:gravity="center"
+                          android:maxLines="2"
+                          android:minHeight="54dp"
+                          android:paddingHorizontal="16dp"
+                          android:paddingVertical="10dp"
+                          android:text="..."
+                          android:textColor="#FFFFFF"
+                          android:textSize="24sp"
+                          android:textStyle="bold" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:gravity="center"
+                          android:orientation="horizontal">
+
+                          <TextView
+                              android:id="@+id/btnVoiceSearchNow"
+                              android:layout_width="0dp"
+                              android:layout_height="44dp"
+                              android:layout_weight="1.2"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#059669"
+                              android:gravity="center"
+                              android:text="✓ Tìm ngay"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13.5sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceRetry"
+                              android:layout_width="0dp"
+                              android:layout_height="44dp"
+                              android:layout_marginStart="8dp"
+                              android:layout_weight="1.1"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#2563EB"
+                              android:gravity="center"
+                              android:text="↻ Nói lại"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13.5sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceToKeyboard"
+                              android:layout_width="0dp"
+                              android:layout_height="44dp"
+                              android:layout_marginStart="8dp"
+                              android:layout_weight="1.1"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#334155"
+                              android:gravity="center"
+                              android:text="⌨ Gõ phím"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/btnVoiceCancel"
+                              android:layout_width="0dp"
+                              android:layout_height="44dp"
+                              android:layout_marginStart="8dp"
+                              android:layout_weight="0.9"
+                              android:background="@drawable/bg_vt_box"
+                              android:backgroundTint="#475569"
+                              android:gravity="center"
+                              android:text="✕ Đóng"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+                      </LinearLayout>
+                  </LinearLayout>
+              </FrameLayout>'''
+          ax, n_rep = re.subn(r'<LinearLayout\s+android:id="@\+id/voiceOverlayBox"[\s\S]*?</LinearLayout>', new_voice_overlay, ax, count=1)
+          assert n_rep == 1, "Failed to replace voiceOverlayBox"
+          xml_p.write_text(ax, encoding="utf-8")
+
+          # 4. Cập nhật CarProjectionHost.kt & CarVideoScreen.kt
+          host_p = proj / "app/src/main/java/com/automediapro/car/car/CarProjectionHost.kt"
+          hx = host_p.read_text(encoding="utf-8")
+          hx = hx.replace(
+              "private var lastVisibleRect: Rect = Rect()",
+              "private var lastVisibleRect: Rect = Rect()\n    var latestCarContext: CarContext? = null\n        private set"
+          )
+          hx = hx.replace(
+              "mainHandler.removeCallbacks(delayedShutdownRunnable)",
+              "latestCarContext = carContext\n            mainHandler.removeCallbacks(delayedShutdownRunnable)",
+              1
+          )
+          hx = hx.replace(
+              "isParkedInBackground = false\n        CarProjectionBridge.isCarProjected.value = false",
+              "latestCarContext = null\n        isParkedInBackground = false\n        CarProjectionBridge.isCarProjected.value = false"
+          )
+          host_p.write_text(hx, encoding="utf-8")
+
+          scr_p = proj / "app/src/main/java/com/automediapro/car/car/CarVideoScreen.kt"
+          sx = scr_p.read_text(encoding="utf-8")
+          sx = sx.replace(
+              "if (b.carKeyboardOverlay.visibility == View.VISIBLE) {",
+              '''if (b.voiceOverlayBox.visibility == View.VISIBLE) {
+                          val target = findDeepestClickableAt(b.voiceDialogCard, screenX, screenY)
+                          if (target != null) {
+                              target.performClick()
+                          } else if (!hitTestView(b.voiceDialogCard, screenX, screenY)) {
+                              ctrl.cancelVoiceSearchAndRestore()
+                          }
+                          return@post
+                      }
+
+                      if (b.carKeyboardOverlay.visibility == View.VISIBLE) {'''
+          )
+          scr_p.write_text(sx, encoding="utf-8")
+
+          # 5. Cập nhật MainActivity.kt (Không tự phát video sau tìm giọng nói + Nút Back đóng hộp giọng nói)
+          main_p = proj / "app/src/main/java/com/automediapro/car/ui/MainActivity.kt"
+          mx = main_p.read_text(encoding="utf-8")
+          mx = mx.replace(
+              "if (spoken.isNotBlank()) {\n                activeTargetController().performQuerySearch(spoken, autoPlayFirst = true)\n            }",
+              "if (spoken.isNotBlank()) {\n                activeTargetController().performQuerySearch(spoken, autoPlayFirst = false)\n            }"
+          )
+          mx = mx.replace(
+              "binding.screenOffOverlay.visibility == View.VISIBLE -> uiController.toggleScreenBlackout()",
+              "binding.screenOffOverlay.visibility == View.VISIBLE -> uiController.toggleScreenBlackout()\n                    binding.voiceOverlayBox.visibility == View.VISIBLE -> uiController.cancelVoiceSearchAndRestore()"
+          )
+          main_p.write_text(mx, encoding="utf-8")
+
+          # 6. Cập nhật CarTubeController.kt (Tích hợp CarVoiceSearchManager + Không tự phát video khi tìm xong)
+          ctrl_p = proj / "app/src/main/java/com/automediapro/car/ui/CarTubeController.kt"
+          cx = ctrl_p.read_text(encoding="utf-8")
+          cx = cx.replace(
+              "import com.automediapro.car.player.CarEqualizerManager",
+              "import com.automediapro.car.car.CarProjectionHost\nimport com.automediapro.car.player.CarEqualizerManager\nimport com.automediapro.car.player.CarVoiceSearchManager\nimport com.automediapro.car.player.VoiceLangMode"
+          )
+          cx = cx.replace(
+              "private var speechRecognizer: SpeechRecognizer? = null",
+              "private var voiceSearchManager: CarVoiceSearchManager? = null\n    private var wasPlayingBeforeVoice: Boolean = false"
+          )
+          cx = cx.replace(
+              "setupCarKeyboard()",
+              "setupCarKeyboard()\n        setupVoiceSystem()"
+          )
+          cx = cx.replace(
+              "try { speechRecognizer?.destroy() } catch (_: Exception) {}\n        speechRecognizer = null",
+              "voiceSearchManager?.release()\n        voiceSearchManager = null"
+          )
+          cx = cx.replace(
+              '''        binding.tabSearch.setOnClickListener {
+                      selectLeftTab(3)
+                      if (isCarDisplay) {
+                          openCarKeyboardOverlay()
+                      } else {
+                          startVoiceOrFocusSearch()
+                      }
+                  }''',
+              '''        binding.tabSearch.setOnClickListener {
+                      selectLeftTab(3)
+                      startVoiceOrFocusSearch()
+                  }'''
+          )
+          cx = cx.replace(
+              "binding.btnCarKeyboard.setOnClickListener {",
+              '''binding.btnHeaderVoice.setOnClickListener {
+                      hideKeyboard()
+                      startVoiceOrFocusSearch()
+                  }
+                  binding.btnCarKeyboard.setOnClickListener {'''
+          )
+          cx = cx.replace(
+              "binding.carKeyboardOverlay.visibility = View.GONE\n        binding.homeOverlay.visibility = View.VISIBLE",
+              "binding.carKeyboardOverlay.visibility = View.GONE\n        binding.voiceOverlayBox.visibility = View.GONE\n        binding.voiceCandidatesBar.visibility = View.GONE\n        binding.homeOverlay.visibility = View.VISIBLE"
+          )
+
+          old_start_voice = '''    fun startVoiceOrFocusSearch() {
+                  if (onRequestMicPermissionOrFallback?.invoke() == false) {
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                      openCarKeyboardOverlay()
+                      return
+                  }
+                  startInPlaceSpeechRecognizer()
+              }'''
+
+          new_voice_methods = '''    private fun setupVoiceSystem() {
+                  val mgr = CarVoiceSearchManager(
+                      context = context,
+                      carContextProvider = { if (isCarDisplay) CarProjectionHost.latestCarContext else null },
+                      onStateChanged = { _, statusTitle, micBadge ->
+                          binding.tvVoiceTitle.text = statusTitle
+                          binding.tvVoiceMicBadge.text = micBadge
+                          updateVoiceLangPillsUi()
+                      },
+                      onTranscriptUpdated = { liveText ->
+                          binding.tvVoiceContent.text = liveText
+                          binding.tvVoiceContent.setTextColor(Color.WHITE)
+                      },
+                      onLevelChanged = { norm ->
+                          val lp = binding.voiceLevelFill.layoutParams
+                          lp.width = dp((26 + norm * 248).toInt())
+                          binding.voiceLevelFill.layoutParams = lp
+                      },
+                      onFinalResult = { bestQuery, alternatives ->
+                          // Chỉ tự động tìm kiếm và hiển thị danh sách kết quả, KHÔNG tự động phát video
+                          wasPlayingBeforeVoice = false
+                          binding.voiceOverlayBox.visibility = View.GONE
+                          binding.etQuickSearch.setText(bestQuery)
+                          binding.etQuickSearch.setSelection(bestQuery.length)
+                          val wantPl = bestQuery.startsWith("playlist ", ignoreCase = true) ||
+                              bestQuery.startsWith("danh sách phát ", ignoreCase = true)
+                          performQuerySearch(
+                              query = bestQuery,
+                              autoPlayFirst = false,
+                              filter = if (wantPl) SearchFilter.PLAYLISTS_ONLY else SearchFilter.ALL
+                          )
+                          renderVoiceAlternatives(alternatives)
+                      },
+                      onErrorState = { friendlyMessage ->
+                          binding.tvVoiceTitle.text = friendlyMessage
+                          binding.tvVoiceContent.setTextColor(Color.parseColor("#FDE047"))
+                      }
+                  )
+                  voiceSearchManager = mgr
+                  updateVoiceLangPillsUi()
+
+                  binding.btnVoiceLangBilingual.setOnClickListener {
+                      mgr.setLanguageMode(VoiceLangMode.BILINGUAL, restartIfActive = true)
+                      updateVoiceLangPillsUi()
+                  }
+                  binding.btnVoiceLangVi.setOnClickListener {
+                      mgr.setLanguageMode(VoiceLangMode.VIETNAMESE, restartIfActive = true)
+                      updateVoiceLangPillsUi()
+                  }
+                  binding.btnVoiceLangEn.setOnClickListener {
+                      mgr.setLanguageMode(VoiceLangMode.ENGLISH, restartIfActive = true)
+                      updateVoiceLangPillsUi()
+                  }
+                  binding.btnVoiceSearchNow.setOnClickListener {
+                      mgr.finishNowWithCurrentTranscript()
+                  }
+                  binding.btnVoiceRetry.setOnClickListener {
+                      mgr.startListening(allowCarMic = true)
+                  }
+                  binding.btnVoiceToKeyboard.setOnClickListener {
+                      cancelVoiceSearchAndRestore(resumeVideo = false)
+                      openCarKeyboardOverlay()
+                  }
+                  binding.btnVoiceCancel.setOnClickListener {
+                      cancelVoiceSearchAndRestore(resumeVideo = true)
+                  }
+                  binding.voiceOverlayBox.setOnClickListener {
+                      cancelVoiceSearchAndRestore(resumeVideo = true)
+                  }
+              }
+
+              private fun updateVoiceLangPillsUi() {
+                  val mode = voiceSearchManager?.langMode ?: VoiceLangMode.BILINGUAL
+                  val pairs = listOf(
+                      binding.btnVoiceLangBilingual to (mode == VoiceLangMode.BILINGUAL),
+                      binding.btnVoiceLangVi to (mode == VoiceLangMode.VIETNAMESE),
+                      binding.btnVoiceLangEn to (mode == VoiceLangMode.ENGLISH)
+                  )
+                  for ((btn, active) in pairs) {
+                      btn.backgroundTintList = ColorStateList.valueOf(
+                          Color.parseColor(if (active) "#2563EB" else "#1E293B")
+                      )
+                  }
+              }
+
+              private fun renderVoiceAlternatives(alternatives: List<String>) {
+                  val container = binding.voiceCandidatesContainer
+                  container.removeAllViews()
+                  if (alternatives.isEmpty()) {
+                      binding.voiceCandidatesBar.visibility = View.GONE
+                      return
+                  }
+                  val label = TextView(context).apply {
+                      text = "🎤 Gợi ý khác:"
+                      textSize = 11.5f
+                      setTextColor(Color.parseColor("#94A3B8"))
+                      setPadding(dp(4), dp(4), dp(8), dp(4))
+                  }
+                  container.addView(label)
+                  for (alt in alternatives) {
+                      val chip = TextView(context).apply {
+                          text = alt
+                          textSize = 12f
+                          setTypeface(typeface, Typeface.BOLD)
+                          setTextColor(Color.WHITE)
+                          isClickable = true
+                          isFocusable = true
+                          setBackgroundResource(R.drawable.bg_vt_box)
+                          backgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
+                          setPadding(dp(12), dp(6), dp(12), dp(6))
+                          layoutParams = LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          ).apply { marginEnd = dp(6) }
+                          setOnClickListener {
+                              binding.etQuickSearch.setText(alt)
+                              performQuerySearch(alt, autoPlayFirst = false, filter = SearchFilter.ALL)
+                          }
+                      }
+                      container.addView(chip)
+                  }
+                  binding.voiceCandidatesBar.visibility = View.VISIBLE
+              }
+
+              fun cancelVoiceSearchAndRestore(resumeVideo: Boolean = true) {
+                  voiceSearchManager?.cancelListening()
+                  binding.voiceOverlayBox.visibility = View.GONE
+                  if (resumeVideo && wasPlayingBeforeVoice && currentPlayingItem != null) {
+                      wasPlayingBeforeVoice = false
+                      playExplicit()
+                  } else {
+                      wasPlayingBeforeVoice = false
+                  }
+              }
+
+              fun startVoiceOrFocusSearch() {
+                  val mgr = voiceSearchManager ?: return
+                  binding.carKeyboardOverlay.visibility = View.GONE
+
+                  if (!mgr.hasRecordPermission()) {
+                      val handledOnCar = mgr.requestCarMicPermissionIfAvailable(
+                          onGranted = { startVoiceOrFocusSearch() },
+                          onDenied = {
+                              Toast.makeText(context.applicationContext, "Hãy cấp quyền Micro trên điện thoại để tìm giọng nói", Toast.LENGTH_SHORT).show()
+                          }
+                      )
+                      if (!handledOnCar && onRequestMicPermissionOrFallback?.invoke() == false) {
+                          return
+                      }
+                      if (handledOnCar) return
+                  }
+
+                  val currentlyPlayingYt = currentPlayingItem?.isYouTube == true && !binding.youtubeWebView.isUserPaused
+                  val currentlyPlayingExo = currentPlayingItem?.isYouTube == false && (exoPlayer?.isPlaying == true)
+                  if (!mgr.isListening) {
+                      wasPlayingBeforeVoice = currentlyPlayingYt || currentlyPlayingExo
+                  }
+                  pausePlaybackOnly()
+
+                  binding.voiceOverlayBox.visibility = View.VISIBLE
+                  updateVoiceLangPillsUi()
+                  mgr.startListening(allowCarMic = true)
+              }'''
+
+          assert old_start_voice.replace("\n          ", "\n") in cx, "old_start_voice not found"
+          cx = cx.replace(old_start_voice.replace("\n          ", "\n"), new_voice_methods.replace("\n          ", "\n"), 1)
+          cx, n_old_sr = re.subn(r'    private fun startInPlaceSpeechRecognizer\(\) \{[\s\S]*?\n    \}\n', '\n', cx, count=1)
+          assert n_old_sr == 1, "Failed to remove old startInPlaceSpeechRecognizer"
+          ctrl_p.write_text(cx, encoding="utf-8")
+          print("Successfully upgraded project to v4.0-VoicePro!")
+          PYEOF
+
+          python3 -c '
+          import pathlib
+          p = pathlib.Path("/tmp/upgrade_v40.py")
+          lines = p.read_text(encoding="utf-8").splitlines()
+          # Strip the 10-space YAML indentation from /tmp/upgrade_v40.py
+          stripped = "\n".join(l[10:] if l.startswith("          ") else l for l in lines)
+          p.write_text(stripped, encoding="utf-8")
+          '
+          python3 /tmp/upgrade_v40.py "$PROJECT_DIR"
+
+          cd "$PROJECT_DIR"
           export ANDROID_SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
@@ -49,8 +1072,8 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
           cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/apk-output/"
 
-      - name: Upload APK
+      - name: Upload APK (v4.0 Bilingual Car Voice Pro)
         uses: actions/upload-artifact@v4
         with:
-          name: VNCarTubePro-v3.2-16x9-AndroidAuto-APK
+          name: VNCarTubePro-v4.0-VoicePro-APK
           path: apk-output/*.apk
